@@ -236,7 +236,11 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::uint64_t measured = iterations / 4 == 0 ? 1 : iterations / 4;
+    const std::int32_t coolest = harness->temperature;
     const auto run_cycle = [&]() -> bool {
+      // Every cycle climbs the same way: without a restart the readings leave the
+      // range a sample can carry.
+      harness->temperature = coolest;
       for (int step = 0; step < 12; ++step) {
         harness->temperature += 2'000;
         if (!admit(*harness, harness->temperature).ok()) {

@@ -232,7 +232,7 @@ TEM_TEST(a_reentrant_transport_is_refused_rather_than_deadlocking) {
   TEM_REQUIRE(register_facility(*runtime.value(), "zone-a", {"zone-a/p1", "zone-a/p2"}).ok());
 
   Timestamp now = base_time();
-  for (const std::string& probe : {"zone-a/p1", "zone-a/p2"}) {
+  for (const std::string probe : {"zone-a/p1", "zone-a/p2"}) {
     auto admitted = runtime.value()->AdmitSample(
         runtime.value()->Authority(),
         make_sample("zone-a", probe, 40'000, now, probe == "zone-a/p1" ? 1 : 2));
@@ -256,7 +256,7 @@ TEM_TEST(a_stale_dispatch_answer_is_not_recorded_after_the_request_is_superseded
   TEM_REQUIRE(register_facility(rt, "zone-a", {"zone-a/p1", "zone-a/p2"}).ok());
 
   Timestamp now = base_time();
-  for (const std::string& probe : {"zone-a/p1", "zone-a/p2"}) {
+  for (const std::string probe : {"zone-a/p1", "zone-a/p2"}) {
     auto admitted = rt.AdmitSample(
         rt.Authority(), make_sample("zone-a", probe, 40'000, now, probe == "zone-a/p1" ? 1 : 2));
     TEM_REQUIRE(admitted.ok());
@@ -302,7 +302,7 @@ TEM_TEST(concurrent_mutation_from_many_threads_is_serialised_and_consistent) {
       std::uint64_t sequence = static_cast<std::uint64_t>(worker) * 1'000 + 1;
       for (int step = 0; step < 20; ++step) {
         now = now.checked_add(Duration::from_seconds(10)).value_or(now);
-        for (const std::string& probe : {"zone-a/p1", "zone-a/p2"}) {
+        for (const std::string probe : {"zone-a/p1", "zone-a/p2"}) {
           auto admitted = rt.AdmitSample(
               rt.Authority(),
               make_sample("zone-a", probe, 30'000 + (step % 3) * 1'000, now, sequence++));

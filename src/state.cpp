@@ -419,6 +419,66 @@ bool margin_condition_holds(const DomainState& state, const EvidenceAssessment& 
   return true;
 }
 
+// The confirmation that counts for one class and target: the deepest intensity,
+// and of two equal ones the later confirmation.
+const MitigationRecord* counting_confirmation(const IncidentProjection& incident,
+                                              MitigationClass cls, const RequestTarget& target) {
+  const MitigationRecord* best = nullptr;
+  for (const MitigationRecord& record : incident.requests) {
+    if (record.state != MitigationState::Verified || record.request.cls != cls ||
+        !(record.request.target == target)) {
+      continue;
+    }
+    if (best == nullptr || best->request.intensity < record.request.intensity ||
+        (best->request.intensity == record.request.intensity &&
+         best->verified_at < record.verified_at)) {
+      best = &record;
+    }
+  }
+  return best;
+}
+
+// Judges one required class target by target: a confirmed drain of one zone does
+// not resolve the drain another zone still needs, and neither does a shallower
+// one.
+void resolve_targets(const DomainState& state, const IncidentProjection& incident,
+                     const EvidenceAssessment& assessment, MitigationClass cls,
+                     GateEvaluation& evaluation, std::vector<MitigationRequestId>& verified) {
+  std::vector<RequestTarget> confirmed;
+  for (const MitigationRecord& record : incident.requests) {
+    if (record.request.cls == cls && record.state == MitigationState::Verified &&
+        std::find(confirmed.begin(), confirmed.end(), record.request.target) == confirmed.end()) {
+      confirmed.push_back(record.request.target);
+      verified.push_back(counting_confirmation(incident, cls, record.request.target)->request.id);
+    }
+  }
+  const BasisPoints needed = planned_intensity(cls, incident.severity);
+  // A target nothing justifies any more is moot under current evidence.
+  for (const RequestTarget& target : targets_justifying(state, assessment, cls)) {
+    const MitigationRecord* counting = counting_confirmation(incident, cls, target);
+    if (counting != nullptr && !(counting->request.intensity < needed)) {
+      continue;
+    }
+    bool open = false;
+    bool exists = false;
+    for (const MitigationRecord& record : incident.requests) {
+      if (record.request.cls == cls && record.request.target == target) {
+        exists = true;
+        open = open || !record.is_terminal();
+      }
+    }
+    const std::string subject =
+        std::string(mitigation_class_name(cls)) + " of " + target.token().text();
+    if (open) {
+      merge_gate(evaluation, GateResult::Failed, subject + " is still in progress");
+    } else if (exists) {
+      merge_gate(evaluation, GateResult::Failed, subject + " has no verified attempt");
+    } else {
+      merge_gate(evaluation, GateResult::Unknown, subject + " was never requested");
+    }
+  }
+}
+
 GateEvaluation gate(RecoveryGate which) {
   GateEvaluation evaluation;
   evaluation.gate = which;
@@ -428,7 +488,8 @@ GateEvaluation gate(RecoveryGate which) {
 
 }  // namespace
 
-RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now, bool for_closure) {
+RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now, bool for_closure,
+                                      std::uint8_t rules) {
   RecoveryEligibility eligibility;
   eligibility.evaluated_at = now;
   eligibility.evaluated_revision = state.revision;
@@ -503,7 +564,7 @@ RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now, b
     } else {
       evaluation.result = GateResult::Passed;
       for (const ZoneSlot& zone : state.zones) {
-        if (zone.probes.empty()) {
+        if (rules == 0 && zone.probes.empty()) {
           continue;
         }
         bool any = false;
@@ -638,6 +699,10 @@ RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now, b
         if ((required & mitigation_class_bit(cls)) == 0) {
           continue;
         }
+        if (rules != 0) {
+          resolve_targets(state, *incident, assessment, cls, evaluation, verified_requests);
+          continue;
+        }
         bool verified = false;
         bool open = false;
         bool exists = false;
@@ -656,7 +721,7 @@ RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now, b
         if (verified) {
           continue;
         }
-        if (!mitigation_class_justified(state, assessment, cls)) {
+        if (!mitigation_class_justified(state, assessment, cls, rules)) {
           // Nothing addressable still justifies the class: the requirement is
           // moot under current evidence rather than unmet.
           continue;

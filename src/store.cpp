@@ -36,7 +36,9 @@ constexpr const char* kLockFileName = "tem.lock";
 constexpr const char* kSlotFileNames[2] = {"tem-slot-0.tem", "tem-slot-1.tem"};
 constexpr const char* kStageFileNames[2] = {"tem-slot-0.tem.tmp", "tem-slot-1.tem.tmp"};
 constexpr std::size_t kMaxPathLength = 4096;
+#ifdef _WIN32
 constexpr std::size_t kWriteChunk = 1u << 20;
+#endif
 
 std::string narrow(const std::filesystem::path& path) {
   const std::u8string utf8 = path.u8string();
@@ -81,8 +83,17 @@ bool is_reparse_point(const std::filesystem::path& path) {
 Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path,
                                             std::uint64_t max_bytes) {
 #ifdef _WIN32
-  const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  // A scan or a backup may hold the file alone for a moment (see atomic_replace).
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  for (int attempt = 0;; ++attempt) {
+    handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE || ::GetLastError() != ERROR_SHARING_VIOLATION ||
+        attempt >= 100) {
+      break;
+    }
+    ::Sleep(20);
+  }
   if (handle == INVALID_HANDLE_VALUE) {
     return io_error("cannot open file for reading", path, last_error_code());
   }
@@ -296,13 +307,6 @@ void append_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
   }
 }
 
-void store_u32(std::vector<std::uint8_t>& out, std::size_t offset, std::uint32_t value) {
-  out[offset] = static_cast<std::uint8_t>(value & 0xFFu);
-  out[offset + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
-  out[offset + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
-  out[offset + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
-}
-
 }  // namespace
 
 std::filesystem::path slot_path(const std::filesystem::path& root, std::uint32_t slot) {
@@ -331,6 +335,12 @@ Result<std::filesystem::path> canonicalize_store_root(const std::filesystem::pat
     return Status::error(StatusCode::StorePathInvalid, "store root path cannot be resolved")
         .with_context(ec.message());
   }
+  // Asked before the path is resolved: the canonical form no longer shows it.
+  if (is_reparse_point(absolute)) {
+    return Status::error(StatusCode::StorePathInvalid,
+                         "store root is a symbolic link or reparse point")
+        .with_context(narrow(absolute));
+  }
   std::filesystem::path canonical = std::filesystem::weakly_canonical(absolute, ec);
   if (ec) {
     return Status::error(StatusCode::StorePathInvalid, "store root path cannot be canonicalised")
@@ -347,18 +357,15 @@ Result<std::filesystem::path> canonicalize_store_root(const std::filesystem::pat
       return Status::error(StatusCode::StorePathInvalid, "store root is not a directory")
           .with_context(narrow(canonical));
     }
-    if (is_reparse_point(canonical)) {
-      return Status::error(StatusCode::StorePathInvalid,
-                           "store root is a symbolic link or reparse point")
-          .with_context(narrow(canonical));
-    }
     return canonical;
   }
   if (!create_if_missing) {
     return Status::error(StatusCode::StoreNotFound, "store root does not exist")
         .with_context(narrow(canonical));
   }
-  if (!std::filesystem::create_directories(canonical, ec) || ec) {
+  // Another process may create it first, which is no error.
+  std::filesystem::create_directories(canonical, ec);
+  if (ec) {
     return Status::error(StatusCode::StoreIoError, "store root cannot be created")
         .with_context(ec ? ec.message() : std::string("unknown error"));
   }
@@ -436,7 +443,13 @@ bool StoreLock::held() const noexcept { return held_; }
 SlotInfo inspect_slot(const std::filesystem::path& path, std::uint64_t max_bytes) {
   SlotInfo info;
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec) || ec) {
+  if (!std::filesystem::exists(path, ec)) {
+    if (ec) {
+      // Not known to be absent: a store that cannot be looked at is not empty.
+      info.present = true;
+      info.status = io_error("cannot inspect slot file", path, static_cast<std::uint32_t>(ec.value()));
+      return info;
+    }
     info.status = Status::error(StatusCode::StoreNotFound, "slot file is absent");
     return info;
   }
@@ -458,7 +471,12 @@ SlotInfo inspect_slot(const std::filesystem::path& path, std::uint64_t max_bytes
   }
   info.format_version = static_cast<std::uint16_t>(data[8] | (data[9] << 8));
   if (info.format_version != kStoreFormatVersion) {
-    info.status = Status::error(StatusCode::StoreVersionUnsupported, "slot format version differs");
+    const bool intact =
+        read_u32(data.data() + 44) == codec::crc32c(std::span<const std::uint8_t>(data.data(), 44));
+    info.status = intact ? Status::error(StatusCode::StoreVersionUnsupported,
+                                         "slot format version differs")
+                         : Status::error(StatusCode::StoreIntegrityFailure,
+                                         "slot header checksum differs");
     return info;
   }
   if (data[10] != 0 || data[11] != 0) {
@@ -755,6 +773,18 @@ Result<std::unique_ptr<DurableStore>> DurableStore::Open(const StoreOpenOptions&
   }
   store->options_.root = root.value();
   store->root_ = root.value();
+  if (!options.create_if_missing) {
+    // Looking for a store leaves no lock file in a directory that holds none.
+    bool any_slot = false;
+    for (std::uint32_t i = 0; i < kSlotCount; ++i) {
+      std::error_code ec;
+      any_slot = any_slot || std::filesystem::exists(slot_path(store->root_, i), ec) || ec;
+    }
+    if (!any_slot) {
+      return Status::error(StatusCode::StoreNotFound, "store does not exist")
+          .with_context(narrow(store->root_));
+    }
+  }
 
   {
     auto lock = StoreLock::Acquire(store->root_);
@@ -771,13 +801,21 @@ Result<std::unique_ptr<DurableStore>> DurableStore::Open(const StoreOpenOptions&
     slots[i] = inspect_slot(slot_path(store->root_, i), max_bytes);
     any_present = any_present || slots[i].present;
     if (slots[i].present && !slots[i].valid) {
+      const StatusCode code = slots[i].status.code();
+      if (code == StatusCode::StoreIoError || code == StatusCode::StoreVersionUnsupported ||
+          code == StatusCode::BoundsExceeded) {
+        // The slot is not damaged: it cannot be read now, or not by this version or
+        // under this bound. It may be the newest generation, and falling back would
+        // drop it and then overwrite it.
+        return Status::error(code, "a slot of the store cannot be read")
+            .with_context(slots[i].status.to_string());
+      }
       store->report_.other_slot_unusable = true;
     }
   }
 
   std::uint32_t chosen = 0;
   bool found = false;
-  bool recovered_previous = false;
   for (std::uint32_t i = 0; i < kSlotCount; ++i) {
     if (!slots[i].valid) {
       continue;
@@ -785,9 +823,6 @@ Result<std::unique_ptr<DurableStore>> DurableStore::Open(const StoreOpenOptions&
     if (!found || slots[chosen].commit < slots[i].commit ||
         (slots[chosen].commit == slots[i].commit &&
          slots[chosen].generation < slots[i].generation)) {
-      if (found) {
-        recovered_previous = true;
-      }
       chosen = i;
       found = true;
     }
@@ -840,16 +875,17 @@ Result<std::unique_ptr<DurableStore>> DurableStore::Open(const StoreOpenOptions&
   store->snapshot_ = std::move(snapshot).value();
   store->authoritative_slot_ = chosen;
   store->report_.loaded = true;
-  // Either a lower-sequence but valid generation was selected, or the other
-  // slot was unusable and this store fell back to the previous complete
-  // generation. Both are reported rather than hidden.
-  store->report_.previous_generation_recovered = recovered_previous || store->report_.other_slot_unusable;
+  // The slot with the highest commit was selected. When the other one is damaged it
+  // may have been newer, so this is the previous complete generation, and that is
+  // reported rather than hidden.
+  store->report_.previous_generation_recovered = store->report_.other_slot_unusable;
   store->report_.generation = store->snapshot_.store_generation;
   store->report_.commit = store->snapshot_.commit_sequence;
   store->report_.journal_entries = static_cast<std::uint32_t>(store->snapshot_.journal.size());
   store->report_.incidents = static_cast<std::uint32_t>(store->snapshot_.live.incidents.size());
   store->report_.zones = static_cast<std::uint32_t>(store->snapshot_.live.zones.size());
-  store->report_.detail = recovered_previous ? "recovered the previous complete generation"
+  store->report_.detail = store->report_.previous_generation_recovered
+                              ? "recovered the previous complete generation"
                                              : "loaded the latest complete generation";
   return store;
 }

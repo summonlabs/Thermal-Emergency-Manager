@@ -85,8 +85,18 @@ struct ObligationStatusPayload {
   ExternalAuthorityRef source{};
 };
 
+// The rules a tick was decided by. They are recorded with the tick, so that a
+// journal written under earlier rules still replays to the state it produced.
+//   0  first published rules
+//   1  a zone is judged by its current readings even when another of its probes is
+//      not current, and a request for a zone without current evidence is kept;
+//      resolution is judged target by target against the planned intensity; an
+//      unprobed zone is incomplete evidence; recovery completes from Nominal
+inline constexpr std::uint8_t kTickRules = 1;
+
 struct TickPayload {
   std::uint32_t evaluated_zones{0};
+  std::uint8_t rules{0};
 };
 
 struct RequestsIssuedPayload {

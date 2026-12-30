@@ -180,7 +180,8 @@ struct DomainState {
 // the instant; it is recomputed rather than cached so that stale conclusions
 // can never be reused as authority.
 [[nodiscard]] RecoveryEligibility evaluate_recovery(const DomainState& state, Timestamp now,
-                                                    bool for_closure);
+                                                    bool for_closure,
+                                                    std::uint8_t rules = kTickRules);
 
 // True when every gate other than Dwell and ClosureDwell passes. This is the
 // precondition for entering Stabilizing and for remaining in Recovering.

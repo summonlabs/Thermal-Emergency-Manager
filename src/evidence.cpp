@@ -94,6 +94,19 @@ Status validate_sample_shape(const ThermalSample& sample, const ThermalPolicy& p
   if (!sample.source.valid()) {
     return Status::error(StatusCode::EmptyField, "sample has no source reference");
   }
+  for (const RefToken* token : {&sample.zone.token(), &sample.probe.token(), &sample.source.token()}) {
+    const auto canonical = canonical_ref_text(token->kind(), token->text());
+    if (!canonical.ok()) {
+      return canonical.status();
+    }
+  }
+  if (!sample_quality_from_value(static_cast<std::uint8_t>(sample.quality)).has_value() ||
+      !sensor_health_from_value(static_cast<std::uint8_t>(sample.health)).has_value() ||
+      !sample_origin_from_value(static_cast<std::uint8_t>(sample.origin)).has_value()) {
+    return Status::error(StatusCode::UnknownEnumValue,
+                         "sample carries an unknown quality, health or origin")
+        .with_context(sample.probe.text());
+  }
   if (sample.sequence.is_absent()) {
     return Status::error(StatusCode::ValueOutOfRange, "sample sequence must be non-zero")
         .with_context(sample.probe.text());
@@ -112,6 +125,14 @@ Status validate_sample_shape(const ThermalSample& sample, const ThermalPolicy& p
   if (sample.has_rate && !carries) {
     return Status::error(StatusCode::InvalidArgument,
                          "a sample that carries no reading must not carry a rate")
+        .with_context(sample.probe.text());
+  }
+  if (!MilliCelsius::in_range(sample.temperature.value())) {
+    return Status::error(StatusCode::ValueOutOfRange, "sample temperature is out of range")
+        .with_context(sample.probe.text());
+  }
+  if (!MilliCelsiusPerMinute::in_range(sample.rate.value())) {
+    return Status::error(StatusCode::ValueOutOfRange, "sample rate is out of range")
         .with_context(sample.probe.text());
   }
   const auto limit = sample.received_at.checked_add(policy.evidence_future_skew);

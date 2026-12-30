@@ -293,7 +293,8 @@ tem_bench --iterations=1500
 
 ## Tests
 
-Six test binaries, 65 test cases, run plainly with no timeout mechanism:
+Six test binaries with 65 test cases, and one `tem_contract_*` program for each
+promise of this document, run plainly with no timeout mechanism:
 
 | Binary | Proof obligations |
 | --- | --- |

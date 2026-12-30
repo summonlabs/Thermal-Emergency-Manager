@@ -375,7 +375,7 @@ TEM_TEST(advisory_relaxation_is_recorded_and_permits_the_request) {
   TEM_REQUIRE(obligation.ok());
 
   Timestamp now = base_time();
-  for (const std::string& probe : {"zone-b/p1", "zone-b/p2"}) {
+  for (const std::string probe : {"zone-b/p1", "zone-b/p2"}) {
     auto admitted = rt.AdmitSample(rt.Authority(),
                                    make_sample("zone-b", probe, 34'000, now, probe == "zone-b/p1" ? 1 : 2));
     TEM_REQUIRE(admitted.ok());

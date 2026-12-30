@@ -138,7 +138,7 @@ TEM_TEST(a_fresh_process_reports_the_store_it_resolves) {
     TEM_REQUIRE(runtime.ok());
     TEM_REQUIRE(register_facility(*runtime.value(), "zone-p", {"zone-p/p1", "zone-p/p2"}).ok());
     Timestamp now = base_time();
-    for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+    for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
       auto admitted = runtime.value()->AdmitSample(
           runtime.value()->Authority(),
           make_sample("zone-p", probe, 33'000, now, probe == "zone-p/p1" ? 1 : 2));
@@ -174,7 +174,7 @@ TEM_TEST(a_restart_under_a_new_epoch_fences_the_previous_plan) {
     std::uint64_t sequence = 1;
     for (int i = 0; i < 20; ++i) {
       now = now.checked_add(Duration::from_seconds(10)).value_or(now);
-      for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+      for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
         auto admitted = runtime.value()->AdmitSample(
             runtime.value()->Authority(),
             make_sample("zone-p", probe, 40'000, now, sequence++));

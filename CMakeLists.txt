@@ -155,6 +155,8 @@ if(TEM_BUILD_TESTS)
   tem_add_test(tem_process_tests tests/process_tests.cpp)
   tem_add_test(tem_scenario_tests tests/scenario_tests.cpp)
   tem_add_test(tem_adversarial_tests tests/adversarial_tests.cpp)
+
+  add_subdirectory(tests/contract)
 endif()
 
 # ---------------------------------------------------------------------------

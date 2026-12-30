@@ -14,16 +14,34 @@
 namespace summon::tem {
 namespace {
 
-// Dispatch re-entrancy guard. A transport that calls back into the runtime
-// would deadlock or corrupt state; the call is refused instead.
-thread_local int g_dispatch_depth = 0;
+// Dispatch re-entrancy guard. A transport that calls back into the runtime that
+// called it would act on a decision that is not finished; the call is refused
+// instead. Another runtime may be called: an adjacent authority can be one.
+class DispatchScope;
+thread_local const DispatchScope* g_innermost_dispatch = nullptr;
 
 class DispatchScope {
  public:
-  DispatchScope() { ++g_dispatch_depth; }
-  ~DispatchScope() { --g_dispatch_depth; }
+  explicit DispatchScope(const void* runtime) : runtime_(runtime), outer_(g_innermost_dispatch) {
+    g_innermost_dispatch = this;
+  }
+  ~DispatchScope() { g_innermost_dispatch = outer_; }
   DispatchScope(const DispatchScope&) = delete;
   DispatchScope& operator=(const DispatchScope&) = delete;
+
+  // True while this thread is inside a dispatch of the runtime.
+  [[nodiscard]] static bool active_for(const void* runtime) noexcept {
+    for (const DispatchScope* scope = g_innermost_dispatch; scope != nullptr; scope = scope->outer_) {
+      if (scope->runtime_ == runtime) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  const void* runtime_;
+  const DispatchScope* outer_;
 };
 
 bool same_policy(const ThermalPolicy& a, const RelaxationPolicy& ra, const ThermalPolicy& b,
@@ -49,6 +67,27 @@ struct DispatchOutcomeRecord {
   DispatchResult result;
 };
 
+// Refuses an input the store could write but no load would accept: a reference
+// that is not canonical, a value out of range, an unknown enumerator.
+Status check_storable(const JournalEntry& entry) {
+  codec::Writer writer;
+  codec::encode(writer, entry);
+  if (!writer.ok()) {
+    return writer.error();
+  }
+  codec::Reader reader(writer.bytes());
+  JournalEntry read_back;
+  codec::decode(reader, read_back);
+  if (reader.ok()) {
+    return Status::success();
+  }
+  const Status& cause = reader.error();
+  const StatusCode code = cause.code() == StatusCode::StoreCorrupt ? StatusCode::InvalidArgument
+                                                                   : cause.code();
+  return Status::error(code, "the input carries a value that cannot be recorded")
+      .with_context(std::string(cause.message()));
+}
+
 const MitigationRecord* find_request_in(const DomainState& state, IncidentId incident,
                                         MitigationRequestId id) {
   const IncidentProjection* projection = find_incident(state, incident);
@@ -72,7 +111,7 @@ struct EmergencyRuntime::Impl {
   [[nodiscard]] StoreSnapshot& snapshot() { return store->snapshot(); }
 
   [[nodiscard]] Status require_usable() const {
-    if (g_dispatch_depth > 0) {
+    if (DispatchScope::active_for(this)) {
       return Status::error(
           StatusCode::ReentrancyRefused,
           "the runtime was re-entered from a mitigation transport callback");
@@ -101,6 +140,14 @@ struct EmergencyRuntime::Impl {
     return check_authority(token, view());
   }
 
+  // Every dwell and every currency is measured on one clock that only advances.
+  [[nodiscard]] Status check_instant(Timestamp at) const {
+    if (at < live().last_input_at) {
+      return Status::error(StatusCode::PreconditionFailed,
+                           "the supplied instant precedes the last accepted input");
+    }
+    return Status::success();
+  }
   [[nodiscard]] JournalEntry make_entry(JournalKind kind, JournalPayload payload, Timestamp at,
                                         IncidentId incident) const {
     JournalEntry entry;
@@ -120,6 +167,13 @@ struct EmergencyRuntime::Impl {
   // it in the journal and retires entries past the retention window into the
   // checkpoint. Returns the outcome; a no-op tick is simply not recorded.
   [[nodiscard]] Result<ApplyOutcome> apply_and_record(JournalEntry entry) {
+    // A sample was judged field by field before it came here.
+    if (entry.kind != JournalKind::EvidenceAdmitted) {
+      const Status storable = check_storable(entry);
+      if (!storable.ok()) {
+        return storable;
+      }
+    }
     DomainState& state = live();
     auto outcome = apply(state, entry);
     if (!outcome.ok()) {
@@ -199,7 +253,9 @@ Result<std::unique_ptr<EmergencyRuntime>> EmergencyRuntime::Open(const RuntimeOp
   StoreSnapshot& snapshot_ref = impl.snapshot();
   DomainState& state = snapshot_ref.live;
 
-  if (impl.store->open_report().created) {
+  // A process that died between the two first commits left a store without an
+  // authority: nothing was decided in it yet.
+  if (impl.store->open_report().created || state.epoch.is_absent()) {
     DomainState initial;
     initial.incarnation = options.incarnation;
     initial.epoch = options.epoch;
@@ -221,6 +277,10 @@ Result<std::unique_ptr<EmergencyRuntime>> EmergencyRuntime::Open(const RuntimeOp
         .with_context("durable epoch " + std::to_string(state.epoch.value()));
   }
   const Timestamp recovered_at = state.last_input_at;
+  StoreRecoveredPayload recovered;
+  recovered.rollover = options.epoch > state.epoch;
+  recovered.previous_incarnation = state.incarnation;
+  recovered.previous_epoch = state.epoch;
   if (options.epoch > state.epoch) {
     AuthorityRolledOverPayload payload;
     payload.incarnation = options.incarnation;
@@ -241,6 +301,14 @@ Result<std::unique_ptr<EmergencyRuntime>> EmergencyRuntime::Open(const RuntimeOp
       return Status::error(StatusCode::PreconditionFailed,
                            "the durable store was written under a different policy generation");
     }
+    // The next load judges the state by the adopted bounds.
+    DomainState adopted = state;
+    adopted.policy = options.policy;
+    const Status limits = validate_state_limits(adopted);
+    if (!limits.ok()) {
+      return Status::error(limits.code(), "the durable state exceeds the bounds of the new policy")
+          .with_context(std::string(limits.message()));
+    }
     PolicyAdoptedPayload payload;
     payload.policy = options.policy;
     payload.relaxation = options.relaxation;
@@ -251,10 +319,6 @@ Result<std::unique_ptr<EmergencyRuntime>> EmergencyRuntime::Open(const RuntimeOp
     }
   }
 
-  StoreRecoveredPayload recovered;
-  recovered.rollover = options.epoch > state.epoch;
-  recovered.previous_incarnation = state.incarnation;
-  recovered.previous_epoch = state.epoch;
   auto applied = impl.apply_and_record(
       impl.make_entry(JournalKind::StoreRecovered, std::move(recovered), recovered_at, IncidentId{}));
   if (!applied.ok()) {
@@ -565,6 +629,7 @@ Result<TickReport> EmergencyRuntime::Tick(const AuthorityToken& token, Timestamp
     // 2. Evaluate the tick.
     TickPayload tick_payload;
     tick_payload.evaluated_zones = static_cast<std::uint32_t>(state.zones.size());
+    tick_payload.rules = kTickRules;
     incident_id = state.current_incident;
     JournalEntry tick_entry =
         impl.make_entry(JournalKind::Tick, std::move(tick_payload), now, incident_id);
@@ -609,9 +674,13 @@ Result<TickReport> EmergencyRuntime::Tick(const AuthorityToken& token, Timestamp
           if (record.request.cls != planned.cls || !(record.request.target == planned.target)) {
             continue;
           }
-          ++attempts;
+          // A request of another intensity is another requirement: deeper than what
+          // was confirmed or refused before.
+          if (record.request.intensity == planned.intensity) {
+            ++attempts;
+          }
           if (record.state == MitigationState::Verified) {
-            has_verified = true;
+            has_verified = has_verified || !(record.request.intensity < planned.intensity);
           } else if (!record.is_terminal()) {
             if (record.request.key == key) {
               has_open = true;
@@ -625,6 +694,11 @@ Result<TickReport> EmergencyRuntime::Tick(const AuthorityToken& token, Timestamp
           continue;
         }
         if (attempts >= kMaxRequestAttempts) {
+          continue;
+        }
+        if (incident->requests.size() >= state.policy.bounds.max_requests_per_incident) {
+          // The table is full. The requirement stays unmet, which blocks recovery;
+          // the decision itself is still taken and recorded.
           continue;
         }
         if (has_open_other_fingerprint) {
@@ -699,7 +773,7 @@ Result<TickReport> EmergencyRuntime::Tick(const AuthorityToken& token, Timestamp
       }
       DispatchOutcomeRecord record;
       record.request = request;
-      DispatchScope scope;
+      DispatchScope scope(&impl);
       record.result = impl.transport->Dispatch(request);
       outcomes.push_back(std::move(record));
     }
@@ -923,6 +997,10 @@ Result<MitigationRequest> EmergencyRuntime::IssueRequest(const AuthorityToken& t
   if (incident->closed) {
     return Status::error(StatusCode::IncidentClosed, "the incident is closed");
   }
+  const Status instant = impl.check_instant(now);
+  if (!instant.ok()) {
+    return instant;
+  }
   if (!draft.target.valid()) {
     return Status::error(StatusCode::EmptyField, "the request target is empty");
   }
@@ -991,12 +1069,13 @@ Result<MitigationRequest> EmergencyRuntime::IssueRequest(const AuthorityToken& t
   request.key = key;
   request.created_at = now;
   request.has_expiry = options.has_expiry;
-  request.expires_at = options.has_expiry
+  // An instant that was not given means the window of the policy.
+  request.expires_at = options.has_expiry && options.expires_at != Timestamp{}
                            ? options.expires_at
                            : now.checked_add(state.policy.request_validity).value_or(now);
   request.has_verification_deadline = options.has_verification_deadline;
   request.verification_deadline =
-      options.has_verification_deadline
+      options.has_verification_deadline && options.verification_deadline != Timestamp{}
           ? options.verification_deadline
           : now.checked_add(state.policy.verification_deadline).value_or(now);
 
@@ -1040,12 +1119,18 @@ Result<MitigationRequest> EmergencyRuntime::IssueRequest(const AuthorityToken& t
   Status commit_status;
   DispatchResult dispatch;
   {
-    DispatchScope scope;
+    DispatchScope scope(&impl);
     dispatch = impl.transport->Dispatch(issued);
   }
 
   {
     std::lock_guard<std::mutex> guard(impl.mutex);
+    if (impl.closed || impl.degraded) {
+      // The answer cannot be recorded. The request stays planned in the store, and
+      // the next opening resolves its dispatch as indeterminate.
+      ++impl.stats.dispatch_indeterminate;
+      return issued;
+    }
     const MitigationRecord* existing = find_request_in(impl.live(), incident_id, issued.id);
     if (existing != nullptr && existing->state == MitigationState::Planned) {
       const Timestamp recorded_at = impl.live().last_input_at;
@@ -1119,6 +1204,10 @@ VoidResult EmergencyRuntime::AcknowledgeRequest(const AuthorityToken& token, Mit
   if (!authority.ok()) {
     return authority;
   }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
+  }
   RequestAcknowledgedPayload payload;
   payload.request = id;
   payload.external_ref = external_ref;
@@ -1144,6 +1233,10 @@ VoidResult EmergencyRuntime::ObserveRequest(const AuthorityToken& token, Mitigat
   if (!authority.ok()) {
     return authority;
   }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
+  }
   RequestObservedPayload payload;
   payload.request = id;
   payload.external_ref = external_ref;
@@ -1167,6 +1260,10 @@ VoidResult EmergencyRuntime::VerifyRequest(const AuthorityToken& token, Mitigati
   auto authority = impl.check_token(token);
   if (!authority.ok()) {
     return authority;
+  }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
   }
   RequestVerifiedPayload payload;
   payload.request = id;
@@ -1196,6 +1293,10 @@ VoidResult EmergencyRuntime::FailRequest(const AuthorityToken& token, Mitigation
     return Status::error(StatusCode::InvalidArgument,
                          "a failure report must carry a failure code");
   }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
+  }
   RequestFailedPayload payload;
   payload.request = id;
   payload.failure = failure;
@@ -1220,6 +1321,10 @@ VoidResult EmergencyRuntime::AbandonRequest(const AuthorityToken& token, Mitigat
   if (!authority.ok()) {
     return authority;
   }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
+  }
   RequestAbandonedPayload payload;
   payload.request = id;
   auto applied = impl.apply_and_record(impl.make_entry(
@@ -1242,6 +1347,10 @@ VoidResult EmergencyRuntime::RelaxConstraint(const AuthorityToken& token, Obliga
   auto authority = impl.check_token(token);
   if (!authority.ok()) {
     return authority;
+  }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
   }
   DomainState& state = impl.live();
   const ObligationSlot* slot = find_obligation(state, id);
@@ -1266,6 +1375,10 @@ VoidResult EmergencyRuntime::RelaxConstraint(const AuthorityToken& token, Obliga
   IncidentProjection* incident = find_incident(state, state.current_incident);
   if (incident == nullptr) {
     return Status::error(StatusCode::NoActiveIncident, "no incident is open");
+  }
+  if (incident->closed) {
+    // Closing the incident re-imposed every constraint.
+    return Status::error(StatusCode::IncidentClosed, "the incident is closed");
   }
   for (const RelaxationRecord& relaxation : incident->relaxations) {
     if (relaxation.obligation == id && relaxation.cls == cls && relaxation.active) {
@@ -1302,6 +1415,10 @@ VoidResult EmergencyRuntime::ReimposeConstraint(const AuthorityToken& token, Obl
   auto authority = impl.check_token(token);
   if (!authority.ok()) {
     return authority;
+  }
+  const Status instant = impl.check_instant(at);
+  if (!instant.ok()) {
+    return instant;
   }
   DomainState& state = impl.live();
   if (find_obligation(state, id) == nullptr) {

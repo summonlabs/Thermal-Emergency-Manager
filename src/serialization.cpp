@@ -10,7 +10,6 @@ namespace summon::tem::codec {
 namespace {
 
 constexpr std::size_t kMaxText = HardLimits::kMaxDescriptionLength;
-constexpr std::uint32_t kMaxList = HardLimits::kMaxZones * 4u;
 
 Status corrupt(const char* what) { return Status::error(StatusCode::StoreCorrupt, what); }
 
@@ -906,7 +905,10 @@ void encode(Writer& writer, const JournalPayload& value) {
           encode(writer, payload.status_at);
           encode(writer, payload.source.token());
         } else if constexpr (std::is_same_v<PayloadType, TickPayload>) {
-          writer.u32(payload.evaluated_zones);
+          // The zone count is far below 2^24; the byte above it holds the rules,
+          // which are zero in every journal written before they were recorded.
+          writer.u32((payload.evaluated_zones & 0x00FFFFFFu) |
+                     (static_cast<std::uint32_t>(payload.rules) << 24));
         } else if constexpr (std::is_same_v<PayloadType, RequestsIssuedPayload>) {
           writer.count(static_cast<std::uint32_t>(payload.requests.size()));
           for (const MitigationRequest& request : payload.requests) {
@@ -1031,7 +1033,14 @@ void decode(Reader& reader, JournalPayload& value) {
     }
     case 7: {
       TickPayload payload;
-      payload.evaluated_zones = reader.u32();
+      const std::uint32_t raw = reader.u32();
+      payload.evaluated_zones = raw & 0x00FFFFFFu;
+      payload.rules = static_cast<std::uint8_t>(raw >> 24);
+      if (reader.ok() && payload.rules > kTickRules) {
+        reader.fail(Status::error(StatusCode::StoreVersionUnsupported,
+                                  "a tick was decided by rules this version does not know"));
+        return;
+      }
       value = std::move(payload);
       break;
     }

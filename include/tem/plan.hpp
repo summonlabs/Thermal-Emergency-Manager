@@ -64,7 +64,8 @@ struct EscalationPlan {
 [[nodiscard]] bool request_still_required(const DomainState& state,
                                           const IncidentProjection& incident,
                                           const EvidenceAssessment& assessment,
-                                          const MitigationRecord& record);
+                                          const MitigationRecord& record,
+                                          std::uint8_t rules = kTickRules);
 
 // True when at least one addressable target in the facility currently justifies
 // the mitigation class. A required class with no such target is moot: there is
@@ -73,11 +74,17 @@ struct EscalationPlan {
 // requests.
 [[nodiscard]] bool mitigation_class_justified(const DomainState& state,
                                               const EvidenceAssessment& assessment,
-                                              MitigationClass cls);
+                                              MitigationClass cls,
+                                              std::uint8_t rules = kTickRules);
+
+// Every target in the facility that currently justifies the mitigation class.
+[[nodiscard]] std::vector<RequestTarget> targets_justifying(const DomainState& state,
+                                                            const EvidenceAssessment& assessment,
+                                                            MitigationClass cls);
 
 // Maximum number of attempts the runtime will make for one required
-// (class, target) pair before it stops re-issuing and lets the requirement stay
-// unmet, which by construction blocks recovery.
+// (class, target) pair at one intensity before it stops re-issuing and lets the
+// requirement stay unmet, which by construction blocks recovery.
 inline constexpr std::uint32_t kMaxRequestAttempts = 3;
 
 }  // namespace summon::tem

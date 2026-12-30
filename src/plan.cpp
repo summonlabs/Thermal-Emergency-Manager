@@ -22,8 +22,11 @@ Severity mitigation_class_min_severity(MitigationClass cls) noexcept {
 
 namespace {
 
-Severity zone_level(const ZoneAssessment& zone, const ThermalPolicy& policy) noexcept {
-  if (zone.cls != FreshnessClass::Fresh || !zone.has_temperature) {
+Severity zone_level(const ZoneAssessment& zone, const ThermalPolicy& policy,
+                    std::uint8_t rules = kTickRules) noexcept {
+  // The temperature is that of the current readings. A probe that stopped
+  // reporting never hides what its neighbour still measures.
+  if (!zone.has_temperature || (rules == 0 && zone.cls != FreshnessClass::Fresh)) {
     return Severity::Nominal;
   }
   Severity level = Severity::Nominal;
@@ -60,25 +63,26 @@ const ZoneAssessment* zone_assessment(const EvidenceAssessment& assessment,
   return nullptr;
 }
 
-// Resolves the thermal zone a request target belongs to, using the opaque
-// facility bindings supplied by the facility authority.
-const ThermalZoneRef* zone_of_target(const DomainState& state, const RequestTarget& target) noexcept {
+// Resolves the thermal zones a request target serves, using the opaque facility
+// bindings supplied by the facility authority.
+std::vector<const ThermalZoneRef*> zones_of_target(const DomainState& state,
+                                                   const RequestTarget& target) {
+  std::vector<const ThermalZoneRef*> zones;
   if (target.kind() == RefKind::ThermalZone) {
-    return &target.zone();
+    zones.push_back(&target.zone());
+    return zones;
   }
   for (const TargetBinding& binding : state.bindings) {
-    if (target.kind() == RefKind::PowerDomain && binding.power_domain == target.power_domain()) {
-      return &binding.zone;
-    }
-    if (target.kind() == RefKind::Equipment) {
-      for (const EquipmentRef& equipment : binding.equipment) {
-        if (equipment == target.equipment()) {
-          return &binding.zone;
-        }
-      }
+    const bool serves =
+        target.kind() == RefKind::PowerDomain
+            ? binding.power_domain == target.power_domain()
+            : std::find(binding.equipment.begin(), binding.equipment.end(), target.equipment()) !=
+                  binding.equipment.end();
+    if (serves) {
+      zones.push_back(&binding.zone);
     }
   }
-  return nullptr;
+  return zones;
 }
 
 bool same_target(const RequestTarget& a, const RequestTarget& b) noexcept { return a == b; }
@@ -115,33 +119,42 @@ Severity zone_justified_severity(const ZoneAssessment& zone, const ThermalPolicy
 }
 
 bool request_still_required(const DomainState& state, const IncidentProjection& incident,
-                            const EvidenceAssessment& assessment,
-                            const MitigationRecord& record) {
+                            const EvidenceAssessment& assessment, const MitigationRecord& record,
+                            std::uint8_t rules) {
   const std::uint8_t required = required_class_mask(incident.severity);
   if ((required & mitigation_class_bit(record.request.cls)) == 0) {
     return false;
   }
-  const ThermalZoneRef* zone = zone_of_target(state, record.request.target);
-  if (zone == nullptr) {
+  // A power domain or a piece of equipment may serve several zones.
+  const std::vector<const ThermalZoneRef*> zones = zones_of_target(state, record.request.target);
+  if (zones.empty()) {
     // Without a binding the runtime cannot re-derive the target's condition, so
     // it does not abandon an outstanding request it cannot re-justify.
     return true;
   }
-  const ZoneAssessment* measured = zone_assessment(assessment, *zone);
-  if (measured == nullptr) {
-    return true;
+  const std::size_t considered = rules == 0 ? 1 : zones.size();
+  for (std::size_t index = 0; index < considered; ++index) {
+    const ZoneAssessment* measured = zone_assessment(assessment, *zones[index]);
+    if (measured == nullptr) {
+      return true;
+    }
+    if (rules != 0 && measured->cls != FreshnessClass::Fresh) {
+      return true;  // lost evidence is never read as recovery
+    }
+    if (!(severity_ordinal(zone_level(*measured, state.policy, rules)) <
+          severity_ordinal(mitigation_class_min_severity(record.request.cls)))) {
+      return true;
+    }
   }
-  const Severity level = zone_level(*measured, state.policy);
-  return !(severity_ordinal(level) <
-           severity_ordinal(mitigation_class_min_severity(record.request.cls)));
+  return false;
 }
 
 bool mitigation_class_justified(const DomainState& state, const EvidenceAssessment& assessment,
-                                MitigationClass cls) {
+                                MitigationClass cls, std::uint8_t rules) {
   const Severity threshold = mitigation_class_min_severity(cls);
   if (cls == MitigationClass::DerateAccelerators || cls == MitigationClass::DrainWorkload) {
     for (const ZoneAssessment& zone : assessment.zones) {
-      if (!(severity_ordinal(zone_level(zone, state.policy)) < severity_ordinal(threshold))) {
+      if (!(severity_ordinal(zone_level(zone, state.policy, rules)) < severity_ordinal(threshold))) {
         return true;
       }
     }
@@ -152,7 +165,7 @@ bool mitigation_class_justified(const DomainState& state, const EvidenceAssessme
     if (measured == nullptr) {
       continue;
     }
-    if (severity_ordinal(zone_level(*measured, state.policy)) < severity_ordinal(threshold)) {
+    if (severity_ordinal(zone_level(*measured, state.policy, rules)) < severity_ordinal(threshold)) {
       continue;
     }
     if (cls == MitigationClass::ReducePower && binding.power_domain.valid()) {
@@ -163,6 +176,40 @@ bool mitigation_class_justified(const DomainState& state, const EvidenceAssessme
     }
   }
   return false;
+}
+
+std::vector<RequestTarget> targets_justifying(const DomainState& state,
+                                              const EvidenceAssessment& assessment,
+                                              MitigationClass cls) {
+  std::vector<RequestTarget> targets;
+  const auto add = [&targets](RequestTarget target) {
+    if (std::find(targets.begin(), targets.end(), target) == targets.end()) {
+      targets.push_back(std::move(target));
+    }
+  };
+  const std::uint8_t threshold = severity_ordinal(mitigation_class_min_severity(cls));
+  for (const ZoneAssessment& zone : assessment.zones) {
+    if (severity_ordinal(zone_level(zone, state.policy)) < threshold) {
+      continue;
+    }
+    if (mitigation_target_kind(cls) == RefKind::ThermalZone) {
+      add(RequestTarget::for_zone(zone.zone));
+      continue;
+    }
+    const TargetBinding* binding = find_binding(state, zone.zone);
+    if (binding == nullptr) {
+      continue;
+    }
+    if (cls == MitigationClass::ReducePower && binding->power_domain.valid()) {
+      add(RequestTarget::for_power_domain(binding->power_domain));
+    }
+    if (cls == MitigationClass::IsolateEquipment) {
+      for (const EquipmentRef& equipment : binding->equipment) {
+        add(RequestTarget::for_equipment(equipment));
+      }
+    }
+  }
+  return targets;
 }
 
 EscalationPlan plan_escalation(const DomainState& state, Timestamp now) {

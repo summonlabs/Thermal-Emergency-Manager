@@ -84,6 +84,8 @@ struct MitigationRequestDraft {
   std::vector<RefToken> evidence_refs{};
 };
 
+// An expiry or a deadline that is switched on without an instant is the window of
+// the policy, counted from the instant of the request.
 struct IssueOptions {
   bool has_client_key{false};
   IdempotencyKey client_key{};

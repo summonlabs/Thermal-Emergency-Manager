@@ -994,7 +994,9 @@ Result<ScenarioOutcome> ScenarioRunner::Run(ScenarioId id) {
       rule.code = 21;
       rule.detail = "facility authority refused isolation";
       transport.SetRule(MitigationClass::IsolateEquipment, rule);
-      plant.SetInitial(config_.zones.front().zone, MilliCelsius::from_value(50'000));
+      // Already at the level: a full drain stops the modelled rise, and must not be
+      // enough to contain it.
+      plant.SetInitial(config_.zones.front().zone, MilliCelsius::from_value(56'000));
       plant.SetRamp(config_.zones.front().zone, MilliCelsiusPerMinute::from_value(4'000));
       auto status = session.Run(Duration::from_minutes(9));
       if (!status.ok()) {
@@ -1123,7 +1125,9 @@ Result<ScenarioOutcome> ScenarioRunner::Run(ScenarioId id) {
     }
 
     case ScenarioId::ObligationBlocked: {
-      plant.SetInitial(config_.zones.front().zone, MilliCelsius::from_value(50'000));
+      // Already at the level: a full drain stops the modelled rise, and must not be
+      // enough to contain it.
+      plant.SetInitial(config_.zones.front().zone, MilliCelsius::from_value(56'000));
       plant.SetRamp(config_.zones.front().zone, MilliCelsiusPerMinute::from_value(4'000));
       auto status = session.Run(Duration::from_minutes(9));
       if (!status.ok()) {

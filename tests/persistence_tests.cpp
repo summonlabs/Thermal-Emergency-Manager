@@ -38,7 +38,7 @@ Status run_durable_workload(EmergencyRuntime& runtime, int ticks) {
   std::uint64_t sequence = 1;
   for (int i = 0; i < ticks; ++i) {
     now = now.checked_add(Duration::from_seconds(10)).value_or(now);
-    for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+    for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
       auto admitted = runtime.AdmitSample(
           runtime.Authority(),
           make_sample("zone-p", probe, 22'000 + (i % 5) * 1'000, now, sequence++));
@@ -367,7 +367,7 @@ TEM_TEST(restored_observations_are_not_current_evidence_until_revalidated) {
   std::unique_ptr<EmergencyRuntime> runtime = std::move(opened_runtime).value();
   TEM_REQUIRE(register_facility(*runtime, "zone-p", {"zone-p/p1", "zone-p/p2"}).ok());
   Timestamp now = base_time();
-  for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+  for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
     auto admitted = runtime->AdmitSample(
         runtime->Authority(),
         make_sample("zone-p", probe, 41'000, now, probe == "zone-p/p1" ? 1 : 2));
@@ -394,7 +394,7 @@ TEM_TEST(restored_observations_are_not_current_evidence_until_revalidated) {
 
   // A live sample from each probe restores currency.
   Timestamp later = now.checked_add(Duration::from_seconds(10)).value_or(now);
-  for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+  for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
     auto admitted = reopened.value()->AdmitSample(
         reopened.value()->Authority(),
         make_sample("zone-p", probe, 41'000, later, probe == "zone-p/p1" ? 3 : 4));
@@ -420,7 +420,7 @@ TEM_TEST(a_commit_waits_for_a_reader_of_the_slot_it_replaces) {
   const auto step = [&runtime, &sequence](int index) -> Status {
     const Timestamp now =
         base_time().checked_add(Duration::from_seconds(10 * (index + 1))).value_or(base_time());
-    for (const std::string& probe : {"zone-p/p1", "zone-p/p2"}) {
+    for (const std::string probe : {"zone-p/p1", "zone-p/p2"}) {
       auto admitted = runtime->AdmitSample(
           runtime->Authority(), make_sample("zone-p", probe, 22'000 + index * 1'000, now, sequence++));
       if (!admitted.ok()) {

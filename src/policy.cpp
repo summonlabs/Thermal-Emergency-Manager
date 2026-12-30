@@ -18,6 +18,20 @@ Result<ThermalPolicy> validate_policy(const ThermalPolicy& policy) {
     return Status::error(StatusCode::ValueOutOfRange, "policy generation must be non-zero");
   }
 
+  for (const MilliCelsius value :
+       {policy.advisory_enter, policy.warning_enter, policy.critical_enter, policy.emergency_enter,
+        policy.catastrophic_enter, policy.rapid_rate_floor, policy.extreme_rate_floor,
+        policy.recovery_margin, policy.contradiction_tolerance}) {
+    if (!MilliCelsius::in_range(value.value())) {
+      return Status::error(StatusCode::ValueOutOfRange,
+                           "a policy temperature is outside the representable range");
+    }
+  }
+  if (!MilliCelsiusPerMinute::in_range(policy.rapid_rate.value()) ||
+      !MilliCelsiusPerMinute::in_range(policy.extreme_rate.value())) {
+    return Status::error(StatusCode::ValueOutOfRange,
+                         "a policy rate is outside the representable range");
+  }
   const MilliCelsius ladder[5] = {policy.advisory_enter, policy.warning_enter, policy.critical_enter,
                                   policy.emergency_enter, policy.catastrophic_enter};
   for (std::size_t i = 1; i < 5; ++i) {

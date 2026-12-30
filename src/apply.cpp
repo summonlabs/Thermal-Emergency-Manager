@@ -41,11 +41,6 @@ void record_transition(DomainState& state, IncidentProjection& incident, const J
   }
 }
 
-bool same_transition(Severity from_severity, Severity to_severity, Lifecycle from_lifecycle,
-                     Lifecycle to_lifecycle) noexcept {
-  return from_severity == to_severity && from_lifecycle == to_lifecycle;
-}
-
 void set_request_state(MitigationRecord& record, MitigationState next, Timestamp at,
                        FailureCode failure, SupersedeReason supersede, std::int32_t code,
                        const Bounds& bounds) {
@@ -100,15 +95,15 @@ Result<ApplyOutcome> apply_incident_opened(DomainState& state, const JournalEntr
     return Status::error(StatusCode::EvidenceUnknownTarget, "trigger zone is not registered")
         .with_context(payload.trigger_zone.text());
   }
+  auto retire = state.incidents.end();
   if (state.incidents.size() >= state.policy.bounds.max_incidents) {
     // Retire the oldest closed incident; a live incident is never evicted.
-    auto evictable = std::find_if(state.incidents.begin(), state.incidents.end(),
-                                  [](const IncidentProjection& incident) { return incident.closed; });
-    if (evictable == state.incidents.end()) {
+    retire = std::find_if(state.incidents.begin(), state.incidents.end(),
+                          [](const IncidentProjection& incident) { return incident.closed; });
+    if (retire == state.incidents.end()) {
       return Status::error(StatusCode::ResourceExhausted,
                            "incident table is full and no closed incident can be retired");
     }
-    state.incidents.erase(evictable);
   }
 
   const EvidenceAssessment assessment = assess_state(state, entry.at);
@@ -122,6 +117,9 @@ Result<ApplyOutcome> apply_incident_opened(DomainState& state, const JournalEntr
                          "an incident cannot be opened without at least advisory evidence");
   }
 
+  if (retire != state.incidents.end()) {
+    state.incidents.erase(retire);
+  }
   IncidentProjection incident;
   incident.id = state.next_incident_id;
   incident.generation = state.next_generation;
@@ -165,6 +163,7 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
   }
 
   const Bounds& bounds = state.policy.bounds;
+  const std::uint8_t rules = std::get<TickPayload>(entry.payload).rules;
   outcome.severity_before = incident->severity;
   outcome.lifecycle_before = incident->lifecycle;
 
@@ -239,7 +238,7 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
   }
 
   // (4) Lifecycle movement.
-  const RecoveryEligibility eligibility = evaluate_recovery(state, entry.at, false);
+  const RecoveryEligibility eligibility = evaluate_recovery(state, entry.at, false, rules);
   const bool preconditions = recovery_preconditions_hold(eligibility);
   switch (incident->lifecycle) {
     case Lifecycle::Active:
@@ -280,7 +279,18 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
             entry.at.unix_nanos() - incident->last_deescalation_at.unix_nanos();
         spacing_ok = since >= state.policy.deescalation_dwell.nanos();
       }
-      if (dwell_ok && spacing_ok && incident->severity != Severity::Nominal) {
+      if (rules != 0 && spacing_ok && incident->severity == Severity::Nominal) {
+        // Recovery begun at Nominal, after a recovered state that did not hold for
+        // another reason than the temperature: there is no level left to leave.
+        incident->lifecycle = Lifecycle::Recovered;
+        incident->recovered_ok = true;
+        incident->recovered_since = entry.at;
+        record_transition(state, *incident, entry, incident->severity, incident->severity,
+                          Lifecycle::Recovering, Lifecycle::Recovered,
+                          TransitionTrigger::RecoveryCompleted,
+                          "recovery conditions verified at nominal severity");
+        changed = true;
+      } else if (dwell_ok && spacing_ok && incident->severity != Severity::Nominal) {
         const Severity candidate = severity_max(
             severity_from_ordinal(severity_ordinal(incident->severity) - 1u), justified);
         if (severity_ordinal(candidate) < severity_ordinal(incident->severity)) {
@@ -314,6 +324,12 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
                           TransitionTrigger::EvidenceEscalation,
                           "recovered state no longer holds under current evidence");
         changed = true;
+      } else if (rules != 0 && !incident->recovered_ok) {
+        // Restored from the store: the state is held by current evidence again, and
+        // the time it has to hold before closure starts now.
+        incident->recovered_ok = true;
+        incident->recovered_since = entry.at;
+        changed = true;
       }
       break;
     case Lifecycle::None:
@@ -326,7 +342,7 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
     if (record.is_terminal()) {
       continue;
     }
-    if (!request_still_required(state, *incident, assessment, record)) {
+    if (!request_still_required(state, *incident, assessment, record, rules)) {
       set_request_state(record, MitigationState::Abandoned, entry.at, FailureCode::None,
                         SupersedeReason::SeverityReduced, 0, bounds);
       ++outcome.requests_abandoned;
@@ -353,55 +369,14 @@ Result<ApplyOutcome> apply_tick(DomainState& state, const JournalEntry& entry) {
 
 }  // namespace
 
-Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
-  if (entry.revision_before != state.revision) {
-    return Status::error(StatusCode::ReplayDivergence,
-                         "journal entry revision does not match the state revision");
-  }
-  const std::uint64_t expected_sequence = state.journal_sequence.value() + 1u;
-  if (entry.sequence.value() != expected_sequence) {
-    return Status::error(StatusCode::ReplayDivergence,
-                         "journal entry sequence is not contiguous with the state");
-  }
-  if (static_cast<std::uint8_t>(entry.kind) != entry.payload.index() + 1) {
-    return Status::error(StatusCode::MalformedEncoding,
-                         "journal kind does not match its payload alternative");
-  }
+namespace {
 
+// Applies one input other than a tick. A refused input leaves the state exactly
+// as it was: nothing is changed before everything about it has been judged.
+Result<ApplyOutcome> apply_input(DomainState& state, const JournalEntry& entry) {
   const Bounds& bounds = state.policy.bounds;
   ApplyOutcome outcome;
-
-  if (entry.kind == JournalKind::Tick) {
-    auto tick = apply_tick(state, entry);
-    if (!tick.ok()) {
-      return tick.status();
-    }
-    outcome = std::move(tick).value();
-    if (!outcome.state_changed) {
-      // A tick that changes nothing is discarded by the caller and is never
-      // journalled, so its revision claim is irrelevant and no state is
-      // touched.
-      return outcome;
-    }
-    if (entry.revision_after.value() != entry.revision_before.value() + 1u) {
-      return Status::error(StatusCode::ReplayDivergence,
-                           "a state change must advance the revision by exactly one");
-    }
-    state.revision = entry.revision_after;
-    state.journal_sequence = entry.sequence;
-    state.last_input_at = entry.at;
-    return outcome;
-  }
-
-  if (entry.revision_after.value() != entry.revision_before.value() + 1u) {
-    return Status::error(StatusCode::ReplayDivergence,
-                         "a journalled input must advance the revision by exactly one");
-  }
-  state.revision = entry.revision_after;
-  state.journal_sequence = entry.sequence;
-  state.last_input_at = entry.at;
   outcome.state_changed = true;
-
   IncidentProjection* incident = find_incident(state, state.current_incident);
   switch (entry.kind) {
     case JournalKind::IncidentOpened:
@@ -558,6 +533,11 @@ Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
           return Status::error(StatusCode::DuplicateElement,
                                "mitigation request id is already recorded");
         }
+        expected_id = expected_id.next();
+        expected_attempt = expected_attempt.next();
+        expected_command = expected_command.next();
+      }
+      for (const MitigationRequest& request : payload.requests) {
         MitigationRecord record;
         record.request = request;
         record.state = MitigationState::Planned;
@@ -567,9 +547,6 @@ Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
         point.at = entry.at;
         record.history.push_back(point);
         incident->requests.push_back(std::move(record));
-        expected_id = expected_id.next();
-        expected_attempt = expected_attempt.next();
-        expected_command = expected_command.next();
       }
       state.next_request_id = expected_id;
       state.next_attempt_id = expected_attempt;
@@ -802,8 +779,7 @@ Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
       if (incident == nullptr) {
         return Status::error(StatusCode::NoActiveIncident, "no open incident");
       }
-      if (incident->lifecycle != Lifecycle::Recovered && incident->lifecycle != Lifecycle::Active &&
-          incident->lifecycle != Lifecycle::Stabilizing) {
+      if (incident->closed || !lifecycle_transition_allowed(incident->lifecycle, Lifecycle::Closed)) {
         return Status::error(StatusCode::IllegalTransition,
                              "the incident cannot be closed from its current lifecycle");
       }
@@ -923,6 +899,61 @@ Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
   }
 
   return outcome;
+}
+
+}  // namespace
+
+Result<ApplyOutcome> apply(DomainState& state, const JournalEntry& entry) {
+  if (entry.revision_before != state.revision) {
+    return Status::error(StatusCode::ReplayDivergence,
+                         "journal entry revision does not match the state revision");
+  }
+  const std::uint64_t expected_sequence = state.journal_sequence.value() + 1u;
+  if (entry.sequence.value() != expected_sequence) {
+    return Status::error(StatusCode::ReplayDivergence,
+                         "journal entry sequence is not contiguous with the state");
+  }
+  if (static_cast<std::uint8_t>(entry.kind) != entry.payload.index() + 1) {
+    return Status::error(StatusCode::MalformedEncoding,
+                         "journal kind does not match its payload alternative");
+  }
+
+  ApplyOutcome outcome;
+
+  if (entry.kind == JournalKind::Tick) {
+    auto tick = apply_tick(state, entry);
+    if (!tick.ok()) {
+      return tick.status();
+    }
+    outcome = std::move(tick).value();
+    if (!outcome.state_changed) {
+      // A tick that changes nothing is discarded by the caller and is never
+      // journalled, so its revision claim is irrelevant and no state is
+      // touched.
+      return outcome;
+    }
+    if (entry.revision_after.value() != entry.revision_before.value() + 1u) {
+      return Status::error(StatusCode::ReplayDivergence,
+                           "a state change must advance the revision by exactly one");
+    }
+    state.revision = entry.revision_after;
+    state.journal_sequence = entry.sequence;
+    state.last_input_at = entry.at;
+    return outcome;
+  }
+
+  if (entry.revision_after.value() != entry.revision_before.value() + 1u) {
+    return Status::error(StatusCode::ReplayDivergence,
+                         "a journalled input must advance the revision by exactly one");
+  }
+  auto applied = apply_input(state, entry);
+  if (!applied.ok()) {
+    return applied.status();
+  }
+  state.revision = entry.revision_after;
+  state.journal_sequence = entry.sequence;
+  state.last_input_at = entry.at;
+  return applied;
 }
 
 Result<DomainState> replay(const DomainState& checkpoint, const std::vector<JournalEntry>& journal) {
